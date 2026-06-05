@@ -647,6 +647,18 @@ def zendesk_webhook():
 # Health check
 # ---------------------------------------------------------------------------
 
+@app.route("/", methods=["GET"])
+def index():
+    return jsonify({
+        "service": "Zendesk URL Threat Analyzer",
+        "status": "running",
+        "endpoints": {
+            "health": "GET /health",
+            "webhook": "POST /webhook/zendesk",
+        },
+    }), 200
+
+
 @app.route("/health", methods=["GET"])
 def health():
     return jsonify({"status": "ok"}), 200
