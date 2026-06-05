@@ -2,26 +2,29 @@
 Zendesk → VirusTotal + ThreatYeti URL Threat Analysis Webhook
 --------------------------------------------------------------
 Receives a Zendesk webhook, detects whether the ticket is a URL-flagging
-submission, extracts URLs, scans them in parallel with VirusTotal and
-ThreatYeti (Pulsedive), then posts a combined threat report as a Zendesk
-internal note.
+submission, extracts URLs, scans them with VirusTotal and ThreatYeti
+(Pulsedive) in a background worker, then posts a combined threat report
+as a Zendesk internal note (HTML) and tags the ticket.
 
 Required environment variables (set in .env):
   ZENDESK_SUBDOMAIN      e.g. "conceal"
   ZENDESK_EMAIL          agent email used for API auth
   ZENDESK_API_TOKEN      Zendesk API token
   VIRUSTOTAL_API_KEY     VirusTotal v3 API key
-  THRETYETI_API_KEY      ThreatYeti / Pulsedive API key
-  WEBHOOK_SECRET         shared secret to verify Zendesk webhook signatures (optional but recommended)
+  THREATYETI_API_KEY     ThreatYeti / Pulsedive API key
+  WEBHOOK_SECRET         Zendesk webhook signing secret (optional but recommended)
+  MAX_URLS_PER_TICKET    max URLs scanned per ticket (default 3)
 """
 
 import base64
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Optional
@@ -43,8 +46,12 @@ ZENDESK_SUBDOMAIN  = os.environ["ZENDESK_SUBDOMAIN"]
 ZENDESK_EMAIL      = os.environ["ZENDESK_EMAIL"]
 ZENDESK_API_TOKEN  = os.environ["ZENDESK_API_TOKEN"]
 VIRUSTOTAL_API_KEY = os.environ["VIRUSTOTAL_API_KEY"]
-THRETYETI_API_KEY  = os.environ["THRETYETI_API_KEY"]
-WEBHOOK_SECRET     = os.getenv("WEBHOOK_SECRET", "")
+# New spelling preferred; old THRETYETI_API_KEY accepted for backward compat.
+THREATYETI_API_KEY = os.getenv("THREATYETI_API_KEY") or os.getenv("THRETYETI_API_KEY")
+if not THREATYETI_API_KEY:
+    raise RuntimeError("Set THREATYETI_API_KEY in .env")
+WEBHOOK_SECRET      = os.getenv("WEBHOOK_SECRET", "")
+MAX_URLS_PER_TICKET = int(os.getenv("MAX_URLS_PER_TICKET", "3"))
 
 ZENDESK_BASE = f"https://{ZENDESK_SUBDOMAIN}.zendesk.com/api/v2"
 ZENDESK_AUTH = (f"{ZENDESK_EMAIL}/token", ZENDESK_API_TOKEN)
@@ -52,22 +59,28 @@ VT_BASE      = "https://www.virustotal.com/api/v3"
 VT_HEADERS   = {"x-apikey": VIRUSTOTAL_API_KEY, "Accept": "application/json"}
 PD_BASE      = "https://pulsedive.com/api"
 
+# Tag added to the ticket once a scan completes. Used as an idempotency
+# guard: tickets that already carry it are skipped, and the Zendesk trigger
+# should exclude it (see SETUP.md) so note-posting can't re-fire the webhook.
+DONE_TAG = "url_scan_done"
+
 # Keywords that signal a ticket is about flagging a suspicious URL.
-# Tickets matching ANY of these (in subject or body) trigger the scan.
+# Subject matches alone are enough; body matches also require a URL to be
+# present in the body (see is_url_flagging_ticket).
 URL_FLAG_KEYWORDS = [
-    # Generic security terms
+    # Generic security terms (over-generic standalone words like "spam"/
+    # "blocked" were removed to avoid scanning unrelated tickets)
     "suspicious", "phishing", "malicious", "malware", "threat", "unsafe",
-    "harmful", "dangerous", "scam", "spam", "fraud", "ransom", "exploit",
-    "flagg", "flag this", "report url", "report link", "blocked", "blocked url",
+    "harmful", "dangerous", "scam", "fraud", "ransom", "exploit",
+    "flagg", "flag this", "report url", "report link", "blocked url",
     "suspicious url", "suspicious link", "bad link", "bad url",
     # ConcealBrowse ticket format identifiers
     "was flagged by", "false-positive", "false positive",
     "device_intervention", "url type:", "engine intervention",
-    "action: block", "detectedby", "score:",
+    "action: block", "detectedby",
 ]
 
-# Zendesk tags that also trigger the scan (set on the ticket by the customer
-# or an agent, or via a Zendesk trigger).
+# Zendesk tags that also trigger the scan.
 URL_FLAG_TAGS = {"url_flag", "suspicious_url", "threat_report", "url_scan",
                  "concealbrowse", "false_positive", "device_intervention",
                  "url_flag_review"}
@@ -83,41 +96,69 @@ CONCEAL_URL_REGEX = re.compile(
 # Signature verification
 # ---------------------------------------------------------------------------
 
-def _verify_signature(raw_body: bytes, signature_header: Optional[str]) -> bool:
+def _verify_signature(raw_body: bytes, signature: Optional[str],
+                      timestamp: Optional[str]) -> bool:
+    """
+    Zendesk signs webhooks as base64(HMAC-SHA256(secret, timestamp + body)),
+    sent in X-Zendesk-Webhook-Signature with the timestamp in
+    X-Zendesk-Webhook-Signature-Timestamp.
+    """
     if not WEBHOOK_SECRET:
         return True
-    if not signature_header:
-        log.warning("Missing webhook signature header")
+    if not signature or not timestamp:
+        log.warning("Missing webhook signature headers")
         return False
-    expected = hmac.new(WEBHOOK_SECRET.encode(), raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature_header)
+    digest = hmac.new(
+        WEBHOOK_SECRET.encode(), timestamp.encode() + raw_body, hashlib.sha256
+    ).digest()
+    expected = base64.b64encode(digest).decode()
+    return hmac.compare_digest(expected, signature)
 
 
 # ---------------------------------------------------------------------------
 # Ticket classification
 # ---------------------------------------------------------------------------
 
-def is_url_flagging_ticket(subject: str, body: str, tags: list[str]) -> bool:
+def parse_tags(raw) -> list[str]:
+    """Zendesk triggers send {{ticket.tags}} as a space-separated string."""
+    if isinstance(raw, str):
+        return raw.split()
+    if isinstance(raw, list):
+        return [str(t) for t in raw]
+    return []
+
+
+def is_url_flagging_ticket(subject: str, body: str, tags: list[str],
+                           urls: list[str]) -> bool:
     """
     Return True if this ticket looks like a customer flagging a suspicious URL.
 
     Checks (in order):
       1. Explicit Zendesk tag match
-      2. Keyword match in subject (high signal)
-      3. Keyword match in body (lower signal, requires URL also present)
+      2. ConcealBrowse "was flagged" pattern in body
+      3. Keyword match in subject (high signal)
+      4. Keyword match in body (lower signal — requires a URL in the body)
     """
-    # 1. Tag match — most reliable signal
-    if URL_FLAG_TAGS.intersection(set(tags)):
+    if URL_FLAG_TAGS.intersection(tags):
         log.info("Ticket classified as URL-flagging via tag match")
         return True
 
-    combined = f"{subject} {body}".lower()
+    if CONCEAL_URL_REGEX.search(body or ""):
+        log.info("Ticket classified as URL-flagging via ConcealBrowse pattern")
+        return True
 
-    # 2 & 3. Keyword match
+    subject_l = (subject or "").lower()
     for kw in URL_FLAG_KEYWORDS:
-        if kw in combined:
-            log.info("Ticket classified as URL-flagging via keyword '%s'", kw)
+        if kw in subject_l:
+            log.info("Ticket classified as URL-flagging via subject keyword '%s'", kw)
             return True
+
+    if urls:
+        body_l = (body or "").lower()
+        for kw in URL_FLAG_KEYWORDS:
+            if kw in body_l:
+                log.info("Ticket classified as URL-flagging via body keyword '%s'", kw)
+                return True
 
     return False
 
@@ -143,12 +184,23 @@ def extract_urls(text: str) -> list[str]:
     return ordered
 
 
+def defang(url: str) -> str:
+    """hxxp://example[.]com — display-safe, non-clickable form."""
+    return re.sub(r"^http", "hxxp", url, flags=re.IGNORECASE).replace(".", "[.]")
+
+
 # ---------------------------------------------------------------------------
 # VirusTotal
 # ---------------------------------------------------------------------------
 
 def _vt_url_id(url: str) -> str:
     return base64.urlsafe_b64encode(url.encode()).decode().rstrip("=")
+
+
+def _vt_check(r: requests.Response):
+    if r.status_code == 429:
+        raise RuntimeError("VirusTotal rate limit hit (free tier: 4 req/min, 500/day)")
+    r.raise_for_status()
 
 
 def analyze_url_virustotal(url: str) -> dict:
@@ -159,7 +211,7 @@ def analyze_url_virustotal(url: str) -> dict:
         submit = requests.post(
             f"{VT_BASE}/urls", headers=VT_HEADERS, data={"url": url}, timeout=15
         )
-        submit.raise_for_status()
+        _vt_check(submit)
         analysis_id = submit.json()["data"]["id"]
 
         for _ in range(10):
@@ -167,13 +219,13 @@ def analyze_url_virustotal(url: str) -> dict:
             poll = requests.get(
                 f"{VT_BASE}/analyses/{analysis_id}", headers=VT_HEADERS, timeout=15
             )
-            poll.raise_for_status()
+            _vt_check(poll)
             poll_data = poll.json()["data"]
             if poll_data["attributes"]["status"] == "completed":
                 return _vt_build_result(url, poll_data["attributes"]["stats"], url_id)
         raise TimeoutError(f"VirusTotal timed out for {url}")
 
-    r.raise_for_status()
+    _vt_check(r)
     stats = r.json()["data"]["attributes"]["last_analysis_stats"]
     return _vt_build_result(url, stats, url_id)
 
@@ -210,9 +262,6 @@ def _vt_build_result(url: str, stats: dict, url_id: str) -> dict:
 # ThreatYeti (Pulsedive)
 # ---------------------------------------------------------------------------
 
-# Risk level ordering for verdict mapping
-_PD_RISK_ORDER = ["unknown", "none", "very low", "low", "medium", "high", "critical"]
-
 def _pd_verdict(risk: str) -> str:
     r = (risk or "unknown").lower()
     if r in ("high", "critical"):
@@ -225,12 +274,12 @@ def _pd_verdict(risk: str) -> str:
         return "⚪ UNKNOWN"
 
 
-def analyze_url_thretyeti(url: str) -> dict:
+def analyze_url_threatyeti(url: str) -> dict:
     """
     Look up the URL on Pulsedive. If not found, submit for scanning and poll.
     Returns a standardised result dict.
     """
-    params_base = {"key": THRETYETI_API_KEY}
+    params_base = {"key": THREATYETI_API_KEY}
 
     # Step 1: Try existing indicator lookup
     r = requests.get(
@@ -238,18 +287,29 @@ def analyze_url_thretyeti(url: str) -> dict:
         params={**params_base, "indicator": url},
         timeout=15,
     )
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    error = (data.get("error") or "").lower()
 
-    if r.status_code == 200:
-        data   = r.json()
-        risk   = data.get("risk", "unknown")
-        iid    = data.get("iid")
-        return _pd_build_result(url, risk, data.get("riskfactors", []),
-                                data.get("threats", []), data.get("feeds", []), iid)
+    if r.status_code == 200 and not error:
+        return _pd_build_result(url, data.get("risk", "unknown"),
+                                data.get("riskfactors", []),
+                                data.get("threats", []), data.get("feeds", []),
+                                data.get("iid"))
 
-    # Step 2: Not found — submit for scan
-    submit = requests.get(
+    not_found = r.status_code == 404 or "not found" in error
+    if not not_found:
+        raise RuntimeError(
+            f"ThreatYeti lookup failed (HTTP {r.status_code}): "
+            f"{data.get('error') or r.text[:200]}"
+        )
+
+    # Step 2: Not found — submit for scan (POST per Pulsedive API docs)
+    submit = requests.post(
         f"{PD_BASE}/analyze.php",
-        params={**params_base, "value": url, "probe": 0},
+        data={**params_base, "value": url, "probe": 0},
         timeout=15,
     )
     submit.raise_for_status()
@@ -267,12 +327,12 @@ def analyze_url_thretyeti(url: str) -> dict:
         )
         poll.raise_for_status()
         poll_data = poll.json()
-        if poll_data.get("status") == "done":
-            data = poll_data.get("data", {})
-            risk = data.get("risk", "unknown")
-            iid  = data.get("iid")
-            return _pd_build_result(url, risk, data.get("riskfactors", []),
-                                    data.get("threats", []), data.get("feeds", []), iid)
+        if poll_data.get("status") in ("done", "success") and poll_data.get("data"):
+            d = poll_data["data"]
+            return _pd_build_result(url, d.get("risk", "unknown"),
+                                    d.get("riskfactors", []),
+                                    d.get("threats", []), d.get("feeds", []),
+                                    d.get("iid"))
 
     raise TimeoutError(f"ThreatYeti timed out for {url}")
 
@@ -312,14 +372,14 @@ def _pd_build_result(url: str, risk: str, riskfactors: list,
 def scan_url(url: str) -> dict:
     """
     Run VirusTotal and ThreatYeti scans concurrently.
-    Returns { "url": ..., "vt": {...}, "ty": {...} }
+    Returns { "url": ..., "vt": {...}, "ty": {...}, "errors": {source: msg} }
     """
-    results = {"url": url, "vt": None, "ty": None, "errors": []}
+    results = {"url": url, "vt": None, "ty": None, "errors": {}}
 
     with ThreadPoolExecutor(max_workers=2) as ex:
         futures = {
             ex.submit(analyze_url_virustotal, url): "vt",
-            ex.submit(analyze_url_thretyeti,  url): "ty",
+            ex.submit(analyze_url_threatyeti, url): "ty",
         }
         for future in as_completed(futures):
             key = futures[future]
@@ -327,28 +387,40 @@ def scan_url(url: str) -> dict:
                 results[key] = future.result()
             except Exception as exc:
                 log.error("  [%s] failed for %s: %s", key.upper(), url, exc)
-                results["errors"].append(f"{key.upper()}: {exc}")
+                results["errors"][key] = str(exc)
 
     return results
 
 
 # ---------------------------------------------------------------------------
-# Build Zendesk note
+# Build Zendesk note (HTML — Zendesk markdown doesn't render tables)
 # ---------------------------------------------------------------------------
-_SEVERITY_ORDER = {"🔴 MALICIOUS": 0, "🟠 SUSPICIOUS": 1, "⚪ UNKNOWN": 2, "🟢 CLEAN": 3}
+_SEVERITY_ORDER = {
+    "🔴 MALICIOUS":  0,
+    "🟠 SUSPICIOUS": 1,
+    "⚠️ SCAN ERROR": 2,   # ranks above CLEAN so failures never read as clean
+    "⚪ UNKNOWN":    3,
+    "🟢 CLEAN":      4,
+}
 
 def _worst_verdict(*verdicts) -> str:
     return min((v for v in verdicts if v), key=lambda v: _SEVERITY_ORDER.get(v, 99))
 
 
-# Patterns to pull context fields out of ConcealBrowse ticket bodies
+# Patterns to pull context fields out of ConcealBrowse ticket bodies.
+# Emails may arrive markdown-wrapped — "[user@x.com](mailto:user@x.com)" —
+# so email patterns capture the bare address only.
+_EMAIL = r"\[?([\w.+-]+@[\w.-]+\w)"
 _CONCEAL_FIELDS = {
-    "Reporter":  re.compile(r"flagged by\s+(\S+@\S+)", re.IGNORECASE),
-    "Tenant":    re.compile(r"in tenant\s+(.+?)\s*\(", re.IGNORECASE),
-    "Device":    re.compile(r"Device:\s*(.+?)\s*\(", re.IGNORECASE),
-    "Score":     re.compile(r"Score:\s*(\d+)", re.IGNORECASE),
-    "Action":    re.compile(r"Action:\s*(\w+)", re.IGNORECASE),
-    "URL Type":  re.compile(r"URL Type:\s*(\S+)", re.IGNORECASE),
+    "Reporter":    re.compile(r"flagged by\s+" + _EMAIL, re.IGNORECASE),
+    "Tenant":      re.compile(r"in tenant\s+(.+?)\s*\(", re.IGNORECASE),
+    "Tenant ID":   re.compile(r"in tenant\s+.+?\(([0-9a-f-]{36})\)", re.IGNORECASE),
+    "User":        re.compile(r"User:\s*" + _EMAIL, re.IGNORECASE),
+    "Device":      re.compile(r"Device:\s*(.+?)\s*\(", re.IGNORECASE),
+    "Score":       re.compile(r"Score:\s*(\d+)", re.IGNORECASE),
+    "Action":      re.compile(r"Action:\s*(\w+)", re.IGNORECASE),
+    "URL Type":    re.compile(r"URL Type:\s*(\S+)", re.IGNORECASE),
+    "Detected By": re.compile(r"DetectedBy:\s*(\S+)", re.IGNORECASE),
 }
 
 def _extract_conceal_context(body: str) -> dict:
@@ -360,23 +432,29 @@ def _extract_conceal_context(body: str) -> dict:
     return ctx
 
 
-def build_note(scan_results: list[dict], ticket_id: int, ticket_body: str = "") -> str:
-    lines = [
-        f"## 🔍 Automated URL Threat Analysis — Ticket #{ticket_id}",
-        "",
-        "URLs found in this ticket were scanned against **VirusTotal** and **ThreatYeti (Pulsedive)**.",
-        "",
+def _row(source: str, verdict: str, detail: str, permalink: Optional[str]) -> str:
+    link = f'<a href="{html.escape(permalink, quote=True)}">View</a>' if permalink else "—"
+    return (f"<tr><td>{html.escape(source)}</td><td>{verdict}</td>"
+            f"<td>{html.escape(detail)}</td><td>{link}</td></tr>")
+
+
+def build_note(scan_results: list[dict], ticket_id, ticket_body: str = "") -> tuple[str, str]:
+    """
+    Build the internal note as HTML (for Zendesk's html_body field).
+    Returns (html_note, overall_worst_verdict).
+    """
+    parts = [
+        f"<h2>🔍 Automated URL Threat Analysis — Ticket #{html.escape(str(ticket_id))}</h2>",
+        "<p>URLs found in this ticket were scanned against <b>VirusTotal</b> and "
+        "<b>ThreatYeti (Pulsedive)</b>. Scanned URLs are shown defanged "
+        "(<code>hxxp</code>, <code>[.]</code>) — do not visit them directly.</p>",
     ]
 
-    # If this is a ConcealBrowse ticket, surface the key context fields
-    ctx = _extract_conceal_context(ticket_body)
+    ctx = _extract_conceal_context(ticket_body or "")
     if ctx:
-        lines.append("**ConcealBrowse context:**")
-        for k, v in ctx.items():
-            lines.append(f"- {k}: `{v}`")
-        lines.append("")
-
-    lines += ["---", ""]
+        items = "".join(f"<li>{html.escape(k)}: <code>{html.escape(v)}</code></li>"
+                        for k, v in ctx.items())
+        parts.append(f"<p><b>ConcealBrowse context:</b></p><ul>{items}</ul>")
 
     overall_worst = "🟢 CLEAN"
 
@@ -390,50 +468,61 @@ def build_note(scan_results: list[dict], ticket_id: int, ticket_body: str = "") 
         combined   = _worst_verdict(vt_verdict, ty_verdict)
         overall_worst = _worst_verdict(overall_worst, combined)
 
-        lines += [
-            f"### {combined} — `{url}`",
-            "",
-            f"| Source | Verdict | Detail | Report |",
-            f"|--------|---------|--------|--------|",
-        ]
+        parts.append(f"<h3>{combined} — <code>{html.escape(defang(url))}</code></h3>")
 
+        rows = []
         if vt:
-            lines.append(
-                f"| VirusTotal | {vt['verdict']} | {vt['detail']} | [View]({vt['permalink']}) |"
-            )
+            rows.append(_row("VirusTotal", vt["verdict"], vt["detail"], vt["permalink"]))
         else:
-            lines.append(f"| VirusTotal | ⚠️ Error | {'  '.join(sr['errors'])} | — |")
-
+            rows.append(_row("VirusTotal", "⚠️ Error",
+                             sr["errors"].get("vt", "unknown error"), None))
         if ty:
-            lines.append(
-                f"| ThreatYeti | {ty['verdict']} | {ty['detail']} | [View]({ty['permalink']}) |"
-            )
+            rows.append(_row("ThreatYeti", ty["verdict"], ty["detail"], ty["permalink"]))
         else:
-            lines.append(f"| ThreatYeti | ⚠️ Error | {'  '.join(sr['errors'])} | — |")
+            rows.append(_row("ThreatYeti", "⚠️ Error",
+                             sr["errors"].get("ty", "unknown error"), None))
 
-        lines.append("")
-
-    lines += ["---", ""]
+        parts.append(
+            "<table><thead><tr><th>Source</th><th>Verdict</th><th>Detail</th>"
+            "<th>Report</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
+        )
 
     if "🔴" in overall_worst:
-        lines.append("⚠️ **One or more URLs are MALICIOUS. Recommend immediate action.**")
+        summary = "⚠️ <b>One or more URLs are MALICIOUS. Recommend immediate action.</b>"
     elif "🟠" in overall_worst:
-        lines.append("⚠️ **One or more URLs are SUSPICIOUS. Manual review recommended.**")
+        summary = "⚠️ <b>One or more URLs are SUSPICIOUS. Manual review recommended.</b>"
+    elif "⚠️" in overall_worst:
+        summary = "⚠️ <b>One or more scans failed — verdicts incomplete. Manual review required.</b>"
+    elif "⚪" in overall_worst:
+        summary = "⚪ <b>Verdict unknown for one or more URLs. Manual review recommended.</b>"
     else:
-        lines.append("✅ All scanned URLs appear clean across both sources.")
+        summary = "✅ All scanned URLs appear clean across both sources."
 
-    lines += ["", "_— Automated scan by ConcealBrowse Threat Bot_"]
-    return "\n".join(lines)
+    parts.append(f"<p>{summary}</p>")
+    parts.append("<p><i>— Automated scan by ConcealBrowse Threat Bot</i></p>")
+    return "".join(parts), overall_worst
+
+
+def _verdict_tag(overall: str) -> str:
+    if "🔴" in overall:
+        return "url_scan_malicious"
+    if "🟠" in overall:
+        return "url_scan_suspicious"
+    if "⚠️" in overall:
+        return "url_scan_error"
+    if "⚪" in overall:
+        return "url_scan_unknown"
+    return "url_scan_clean"
 
 
 # ---------------------------------------------------------------------------
 # Post internal note to Zendesk
 # ---------------------------------------------------------------------------
 
-def post_internal_note(ticket_id: int, body: str):
+def post_internal_note(ticket_id, html_body: str, extra_tags: Optional[list[str]] = None):
     payload = {
         "ticket": {
-            "comment": {"body": body, "public": False},
+            "comment": {"html_body": html_body, "public": False},
         }
     }
     r = requests.put(
@@ -445,6 +534,48 @@ def post_internal_note(ticket_id: int, body: str):
     r.raise_for_status()
     log.info("Posted internal note to ticket #%s", ticket_id)
 
+    if extra_tags:
+        # update_many supports additional_tags (append without clobbering
+        # tags added by agents/triggers in the meantime)
+        r2 = requests.put(
+            f"{ZENDESK_BASE}/tickets/update_many.json",
+            params={"ids": str(ticket_id)},
+            auth=ZENDESK_AUTH,
+            json={"ticket": {"additional_tags": extra_tags}},
+            timeout=15,
+        )
+        if r2.ok:
+            log.info("Tagged ticket #%s with %s", ticket_id, extra_tags)
+        else:
+            log.warning("Failed to tag ticket #%s (HTTP %s): %s",
+                        ticket_id, r2.status_code, r2.text[:200])
+
+
+# ---------------------------------------------------------------------------
+# Background processing
+# ---------------------------------------------------------------------------
+# Scans can take 30s+ per source; Zendesk webhooks time out in ~10s and
+# retry on failure, which would cause duplicate scans and notes. So the
+# webhook ACKs immediately and the scan runs in a background thread.
+_in_flight: set = set()
+_in_flight_lock = threading.Lock()
+
+
+def process_ticket(ticket_id, ticket_body: str, urls: list[str]):
+    try:
+        log.info("Scanning %d URL(s) from ticket #%s: %s", len(urls), ticket_id, urls)
+        # Sequential across URLs: gentler on VirusTotal free-tier rate limits
+        scan_results = [scan_url(url) for url in urls]
+
+        note_html, overall = build_note(scan_results, ticket_id, ticket_body)
+        post_internal_note(ticket_id, note_html, [DONE_TAG, _verdict_tag(overall)])
+        log.info("Ticket #%s done — overall verdict: %s", ticket_id, overall)
+    except Exception:
+        log.exception("Background processing failed for ticket #%s", ticket_id)
+    finally:
+        with _in_flight_lock:
+            _in_flight.discard(str(ticket_id))
+
 
 # ---------------------------------------------------------------------------
 # Webhook endpoint
@@ -455,7 +586,8 @@ def zendesk_webhook():
     raw_body = request.get_data()
 
     sig = request.headers.get("X-Zendesk-Webhook-Signature")
-    if not _verify_signature(raw_body, sig):
+    ts  = request.headers.get("X-Zendesk-Webhook-Signature-Timestamp")
+    if not _verify_signature(raw_body, sig, ts):
         log.warning("Signature verification failed")
         abort(401)
 
@@ -467,7 +599,7 @@ def zendesk_webhook():
     ticket_id   = payload.get("ticket_id")
     ticket_body = payload.get("ticket_body", "")
     subject     = payload.get("ticket_subject", "")
-    tags        = payload.get("ticket_tags", [])   # list of strings
+    tags        = parse_tags(payload.get("ticket_tags"))
 
     if not ticket_id:
         log.error("Payload missing ticket_id: %s", payload)
@@ -475,26 +607,40 @@ def zendesk_webhook():
 
     log.info("Ticket #%s received — subject: %s | tags: %s", ticket_id, subject, tags)
 
+    # ── Idempotency: skip tickets already scanned ────────────────────────────
+    if DONE_TAG in tags:
+        log.info("Ticket #%s already scanned (%s tag) — skipping", ticket_id, DONE_TAG)
+        return jsonify({"status": "skipped", "reason": "already_scanned"}), 200
+
+    urls = extract_urls(ticket_body)
+
     # ── Gate: only proceed for URL-flagging tickets ──────────────────────────
-    if not is_url_flagging_ticket(subject, ticket_body, tags):
+    if not is_url_flagging_ticket(subject, ticket_body, tags, urls):
         log.info("Ticket #%s is not a URL-flagging ticket — skipping", ticket_id)
         return jsonify({"status": "skipped", "reason": "not a url_flagging ticket"}), 200
 
-    urls = extract_urls(ticket_body)
     if not urls:
         log.info("No URLs found in ticket #%s — skipping", ticket_id)
         return jsonify({"status": "no_urls"}), 200
 
-    log.info("Scanning %d URL(s) from ticket #%s: %s", len(urls), ticket_id, urls)
+    if len(urls) > MAX_URLS_PER_TICKET:
+        log.info("Ticket #%s has %d URLs — scanning first %d",
+                 ticket_id, len(urls), MAX_URLS_PER_TICKET)
+        urls = urls[:MAX_URLS_PER_TICKET]
 
-    scan_results = [scan_url(url) for url in urls]
+    # ── Dedupe concurrent deliveries/retries for the same ticket ─────────────
+    with _in_flight_lock:
+        if str(ticket_id) in _in_flight:
+            log.info("Ticket #%s already being processed — skipping duplicate", ticket_id)
+            return jsonify({"status": "in_progress"}), 200
+        _in_flight.add(str(ticket_id))
 
-    note = build_note(scan_results, ticket_id, ticket_body)
-    post_internal_note(ticket_id, note)
+    # ── ACK now, scan in background (Zendesk webhooks time out in ~10s) ──────
+    threading.Thread(
+        target=process_ticket, args=(ticket_id, ticket_body, urls), daemon=True
+    ).start()
 
-    scanned = [sr["url"] for sr in scan_results]
-    errors  = [e for sr in scan_results for e in sr.get("errors", [])]
-    return jsonify({"status": "ok", "urls_scanned": scanned, "errors": errors}), 200
+    return jsonify({"status": "accepted", "urls_queued": urls}), 200
 
 
 # ---------------------------------------------------------------------------
