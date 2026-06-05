@@ -55,15 +55,29 @@ PD_BASE      = "https://pulsedive.com/api"
 # Keywords that signal a ticket is about flagging a suspicious URL.
 # Tickets matching ANY of these (in subject or body) trigger the scan.
 URL_FLAG_KEYWORDS = [
+    # Generic security terms
     "suspicious", "phishing", "malicious", "malware", "threat", "unsafe",
     "harmful", "dangerous", "scam", "spam", "fraud", "ransom", "exploit",
     "flagg", "flag this", "report url", "report link", "blocked", "blocked url",
     "suspicious url", "suspicious link", "bad link", "bad url",
+    # ConcealBrowse ticket format identifiers
+    "was flagged by", "false-positive", "false positive",
+    "device_intervention", "url type:", "engine intervention",
+    "action: block", "detectedby", "score:",
 ]
 
 # Zendesk tags that also trigger the scan (set on the ticket by the customer
 # or an agent, or via a Zendesk trigger).
-URL_FLAG_TAGS = {"url_flag", "suspicious_url", "threat_report", "url_scan"}
+URL_FLAG_TAGS = {"url_flag", "suspicious_url", "threat_report", "url_scan",
+                 "concealbrowse", "false_positive", "device_intervention",
+                 "url_flag_review"}
+
+# Regex to extract the flagged URL from ConcealBrowse ticket format:
+# "The following url <URL> was flagged by ..."
+CONCEAL_URL_REGEX = re.compile(
+    r"[Tt]he following url\s+(https?://[^\s]+)\s+was flagged",
+    re.IGNORECASE,
+)
 
 # ---------------------------------------------------------------------------
 # Signature verification
@@ -114,9 +128,19 @@ def is_url_flagging_ticket(subject: str, body: str, tags: list[str]) -> bool:
 URL_REGEX = re.compile(r"https?://[^\s\[\]<>\"')\},;]+", re.IGNORECASE)
 
 def extract_urls(text: str) -> list[str]:
-    raw     = URL_REGEX.findall(text or "")
-    cleaned = [re.sub(r"[.,!?]+$", "", u) for u in raw]
-    return list(dict.fromkeys(cleaned))
+    """
+    Extract URLs from ticket body. For ConcealBrowse tickets, the primary
+    flagged URL is pulled from the 'The following url <X> was flagged' pattern
+    and placed first. All other URLs in the body follow (deduped).
+    """
+    text = text or ""
+
+    primary = CONCEAL_URL_REGEX.findall(text)
+    all_urls = [re.sub(r"[.,!?]+$", "", u) for u in URL_REGEX.findall(text)]
+
+    # Primary flagged URL first, then any others (e.g. links in signatures)
+    ordered = list(dict.fromkeys(primary + all_urls))
+    return ordered
 
 
 # ---------------------------------------------------------------------------
@@ -317,15 +341,42 @@ def _worst_verdict(*verdicts) -> str:
     return min((v for v in verdicts if v), key=lambda v: _SEVERITY_ORDER.get(v, 99))
 
 
-def build_note(scan_results: list[dict], ticket_id: int) -> str:
+# Patterns to pull context fields out of ConcealBrowse ticket bodies
+_CONCEAL_FIELDS = {
+    "Reporter":  re.compile(r"flagged by\s+(\S+@\S+)", re.IGNORECASE),
+    "Tenant":    re.compile(r"in tenant\s+(.+?)\s*\(", re.IGNORECASE),
+    "Device":    re.compile(r"Device:\s*(.+?)\s*\(", re.IGNORECASE),
+    "Score":     re.compile(r"Score:\s*(\d+)", re.IGNORECASE),
+    "Action":    re.compile(r"Action:\s*(\w+)", re.IGNORECASE),
+    "URL Type":  re.compile(r"URL Type:\s*(\S+)", re.IGNORECASE),
+}
+
+def _extract_conceal_context(body: str) -> dict:
+    ctx = {}
+    for label, pattern in _CONCEAL_FIELDS.items():
+        m = pattern.search(body)
+        if m:
+            ctx[label] = m.group(1).strip()
+    return ctx
+
+
+def build_note(scan_results: list[dict], ticket_id: int, ticket_body: str = "") -> str:
     lines = [
         f"## 🔍 Automated URL Threat Analysis — Ticket #{ticket_id}",
         "",
         "URLs found in this ticket were scanned against **VirusTotal** and **ThreatYeti (Pulsedive)**.",
         "",
-        "---",
-        "",
     ]
+
+    # If this is a ConcealBrowse ticket, surface the key context fields
+    ctx = _extract_conceal_context(ticket_body)
+    if ctx:
+        lines.append("**ConcealBrowse context:**")
+        for k, v in ctx.items():
+            lines.append(f"- {k}: `{v}`")
+        lines.append("")
+
+    lines += ["---", ""]
 
     overall_worst = "🟢 CLEAN"
 
@@ -438,7 +489,7 @@ def zendesk_webhook():
 
     scan_results = [scan_url(url) for url in urls]
 
-    note = build_note(scan_results, ticket_id)
+    note = build_note(scan_results, ticket_id, ticket_body)
     post_internal_note(ticket_id, note)
 
     scanned = [sr["url"] for sr in scan_results]
